@@ -2,7 +2,10 @@
 
 python build.py <output folder> [address of the last published table]
 Output: p/<3 digits>.json, the digits before the check digit of the barcode:
-  {"d": "2026-12-26", "c": ["chain", ...], "i": {"<barcode>": [[chain number, price], ...]}}
+  {"d": "2026-12-26", "c": ["chain", ...], "i": {"<barcode>": [[chain number, price], ...]},
+   "n": {"<barcode>": "the product's name in Hebrew, when a chain gives one"}}
+  basket.json: the everyday products of basics.json with their price in each chain (0 = none).
+  catalog.json: products of CATALOG_CHAINS chains or more, [barcode, name, price per chain], to search by name.
 Only the standard library is used. Shelf prices, without promotions.
 """
 import collections, concurrent.futures as cf, datetime, gzip, html, http.cookiejar, io, json, os, re, ssl, statistics, sys, time
@@ -17,6 +20,9 @@ STORES = 4            # files (branches) per chain; the price of a chain is the 
 MAX_AGE = 7           # days that a chain's last good prices are kept when its site is down
 MIN_CHAINS, MIN_PRODUCTS = 4, 10000
 MAX_XML = 300 * 1024 * 1024
+RATIO, WEIGHED_RATIO = 1.6, 2.2   # a basic's price further than this from the middle of the chains is another thing
+BASIC_CHAINS = 3      # a basic priced in fewer chains is left out
+CATALOG_CHAINS = 5
 
 
 def opener(hub=False):
@@ -70,23 +76,39 @@ def from_shufersal(_):
     return out
 
 
-def prices_in(blob):
-    """One file (gz, zip or plain XML) -> {barcode: price}. Weighed products are left out: their barcode belongs to the shop."""
+def clean(name):
+    return ' '.join(name.split())[:60]
+
+
+def read_file(blob):
+    """One file (gz, zip or plain XML) -> ({barcode: price}, {name: price} of weighed goods, {barcode: name}).
+    Weighed goods have no common barcode, so they are known by their name; their price is per kilogram."""
     if blob[:2] == b'\x1f\x8b': src = gzip.GzipFile(fileobj=io.BytesIO(blob))
     elif blob[:2] == b'PK': z = zipfile.ZipFile(io.BytesIO(blob)); src = z.open(z.namelist()[0])
     else: src = io.BytesIO(blob)
     xml = src.read(MAX_XML + 1)
     if len(xml) > MAX_XML: raise ValueError('file too large')
-    out = {}
+    out, weighed, names = {}, {}, {}
     for _, e in ET.iterparse(io.BytesIO(xml)):
         if e.tag.lower() not in ('item', 'product'): continue
         f = {c.tag.lower(): (c.text or '').strip() for c in e}
         e.clear()
-        code = barcode(f.get('itemcode', ''))
         try: price = round(float(f.get('itemprice') or 0), 2)
         except ValueError: continue
-        if code and 0 < price <= 10000 and f.get('bisweighted', '0') != '1': out[code] = price
-    return out
+        if not 0 < price <= 10000: continue
+        name = clean(f.get('itemname') or f.get('itemnm') or '')
+        if f.get('bisweighted', '0') == '1':
+            if name: weighed[name] = price
+            continue
+        code = barcode(f.get('itemcode', ''))
+        if code:
+            out[code] = price
+            if name: names[code] = name
+    return out, weighed, names
+
+
+def prices_in(blob):
+    return read_file(blob)[0]
 
 
 def barcode(code):
@@ -102,6 +124,54 @@ def chain_prices(files):
     for p in files:
         for code, price in p.items(): seen[code].append(price)
     return {code: statistics.median_low(v) for code, v in seen.items()}
+
+
+def basket(chains, basics):
+    """chains: [{'p': {barcode: price}, 'w': {name: price}}] -> rows of basics.json with 'p', a price for each chain (0 = none).
+    Among several barcodes or names of the same thing, the price of a chain is the cheapest one."""
+    out = []
+    for b in basics:
+        weighed = 'w' in b
+        keys = [clean(k) for k in b['w']] if weighed else b['c']
+        prices = []
+        for c in chains:
+            table_ = c.get('w' if weighed else 'p') or {}
+            prices.append(min((table_[k] for k in keys if k in table_), default=0))
+        found = [p for p in prices if p]
+        if not found: continue
+        mid, ratio = statistics.median(found), b.get('r', WEIGHED_RATIO if weighed else RATIO)
+        prices = [p if p and mid / ratio <= p <= mid * ratio else 0 for p in prices]
+        if sum(1 for p in prices if p) < BASIC_CHAINS: continue
+        out.append({**{k: v for k, v in b.items() if k not in ('c', 'w', 'r')}, 'p': prices})
+    return out
+
+
+def catalog(chains):
+    """[[barcode, name, price of each chain (0 = none)]] for products of CATALOG_CHAINS chains or more."""
+    rows = collections.defaultdict(dict)
+    for n, c in enumerate(chains):
+        for code, price in c['p'].items(): rows[code][n] = price
+    out = []
+    for code in sorted(rows):
+        row = without_odd(list(rows[code].items()))
+        if len(row) < CATALOG_CHAINS: continue
+        names = [c.get('n', {}).get(code) for c in chains]
+        names = [x for x in names if x]
+        if not names: continue
+        prices = dict(row)
+        # the fullest of the chains' names; a tie goes to the first chain
+        out.append([code, max(names, key=len), *[prices.get(n, 0) for n in range(len(chains))]])
+    return out
+
+
+def basket_warnings(rows, basics, names):
+    """What to say when the table of basics got poor."""
+    out, thin = [], len(basics) - sum(1 for r in rows if sum(1 for p in r['p'] if p) >= 5)
+    if thin > len(basics) // 5: out.append(f'{thin} of {len(basics)} basics are priced in fewer than 5 chains')
+    for n, name in enumerate(names):
+        have = sum(1 for r in rows if r['p'][n])
+        if have < len(rows) * 0.6: out.append(f'{name} has only {have} of {len(rows)} basics')
+    return out
 
 
 def without_odd(row):
@@ -123,6 +193,12 @@ def table(chains):
     return out
 
 
+def hebrew_name(chains, code):
+    """The fullest Hebrew name the chains give this barcode, or ''. A tie goes to the first chain."""
+    names = [c.get('n', {}).get(code, '') for c in chains]
+    return max((x for x in names if re.search('[א-ת]', x)), key=len, default='')
+
+
 def load(chain, base, today):
     name, kind, user = chain
     slug = user or kind
@@ -130,11 +206,14 @@ def load(chain, base, today):
         time.sleep(wait)
         try:
             files = (from_hub if kind == 'hub' else from_shufersal)(user)
-            prices = chain_prices([prices_in(b) for _, b in files])
+            read = [read_file(b) for _, b in files]
+            prices = chain_prices([r[0] for r in read])
             if len(prices) < 1000: raise ValueError(f'only {len(prices)} products')
             day = min(d for d, _ in files).isoformat()
             print(f'{name}: {len(prices)} products of {day}', flush=True)
-            return {'d': day, 'name': name, 'slug': slug, 'p': prices}
+            names = {}
+            for r in read: names.update(r[2])
+            return {'d': day, 'name': name, 'slug': slug, 'p': prices, 'w': chain_prices([r[1] for r in read]), 'n': names}
         except Exception as e: print(f'{name}: {type(e).__name__} {str(e)[:150]}', flush=True)
     if base:
         try:
@@ -163,8 +242,17 @@ def main(folder, base=''):
     if len(got) < MIN_CHAINS or products < MIN_PRODUCTS: sys.exit('Too little data. Nothing is published; the last table stays.')
     names = [c['name'] for c in got]
     for n in range(1000):
-        write(folder, f'p/{n:03}.json', {'d': min(c['d'] for c in got), 'c': names, 'i': shards.get(f'{n:03}', {})})
+        rows = shards.get(f'{n:03}', {})
+        called = {code: name for code in rows if (name := hebrew_name(got, code))}
+        write(folder, f'p/{n:03}.json', {'d': min(c['d'] for c in got), 'c': names, 'i': rows, 'n': called})
     for c in got: write(folder, f'chain/{c["slug"]}.json', c)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'basics.json'), encoding='utf8') as f: basics = json.load(f)
+    rows = basket(got, basics)
+    for line in basket_warnings(rows, basics, names): print(f'::warning::{line}', flush=True)
+    day = min(c['d'] for c in got)
+    write(folder, 'basket.json', {'d': day, 'c': names, 'b': rows})
+    write(folder, 'catalog.json', {'d': day, 'c': names, 'i': catalog(got)})
+    print(f'{len(rows)} of {len(basics)} basics')
     write(folder, 'index.json', {'d': today, 'products': products, 'chains': {c['name']: {'d': c['d'], 'products': len(c['p'])} for c in got}})
 
 
