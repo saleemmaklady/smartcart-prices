@@ -19,17 +19,26 @@ MIN_CHAINS, MIN_PRODUCTS = 4, 10000
 MAX_XML = 300 * 1024 * 1024
 
 
-def opener():
-    # The hub's certificate chain is incomplete on some systems. Nothing secret is sent and the answer is treated as untrusted.
-    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+def opener(hub=False):
+    ctx = ssl.create_default_context()
+    # Only the hub: its certificate chain is incomplete on some systems. Nothing secret is sent and the answer is treated as untrusted.
+    if hub: ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
     o = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), urllib.request.HTTPSHandler(context=ctx))
     o.addheaders = [('User-Agent', 'Mozilla/5.0 (price table)')]
     return o
 
 
-def newest_by_store(names):
-    """File names -> the newest full file of each branch."""
-    last = {}
+def file_day(name):
+    """The day a file was made, from its name: PriceFull<chain>-<branch>-<YYYYMMDD>..."""
+    m = re.search(r'-(20\d{2})(\d{2})(\d{2})', name)
+    try: return datetime.date(*map(int, m.groups())) if m else None
+    except ValueError: return None
+
+
+def newest_by_store(names, today=None):
+    """File names -> the newest full file of each branch. Files older than MAX_AGE days (a closed branch, a dead feed) are left out."""
+    today, last = today or datetime.date.today(), {}
+    names = [n for n in names if file_day(n) and (today - file_day(n)).days <= MAX_AGE]
     for n in sorted(names):
         m = re.match(r'pricefull(\d+(?:-\d+)*?)-(\d{8}.*)$', n, re.I)
         if m: last[m.group(1)] = n
@@ -37,14 +46,14 @@ def newest_by_store(names):
 
 
 def from_hub(user):
-    o = opener()
+    o = opener(hub=True)
     def page(path, data=None): return o.open(HUB + path, urllib.parse.urlencode(data).encode() if data else None, timeout=40).read()
     token = lambda t: re.search(r'name="csrftoken" content="([^"]+)"', t.decode('utf8', 'replace')).group(1)
     page('/login/user', {'username': user, 'password': '', 'r': '', 'csrftoken': token(page('/login'))})
     rows = json.loads(page('/file/json/dir', {'csrftoken': token(page('/file')), 'sSearch': 'PriceFull', 'iDisplayStart': '0', 'iDisplayLength': '5000', 'cd': '/'}))['aaData']
     size = {r['fname']: int(r.get('size') or 0) for r in rows}
     pick = sorted(newest_by_store(size), key=lambda n: -size[n])[:STORES]
-    return [page('/file/d/' + urllib.parse.quote(n)) for n in pick]
+    return [(file_day(n), page('/file/d/' + urllib.parse.quote(n))) for n in pick]
 
 
 def from_shufersal(_):
@@ -55,7 +64,9 @@ def from_shufersal(_):
     out = []
     for i in range(STORES):  # branches spread over the whole list, from the chain's different formats
         links = [html.unescape(x) for x in re.findall(r'href="(https://[^"]+PriceFull[^"]+)"', get(1 + i * pages // STORES))]
-        if links: out.append(o.open(links[len(links) // 2], timeout=90).read())
+        links = [(file_day(x), x) for x in links]
+        links = [x for x in links if x[0] and (datetime.date.today() - x[0]).days <= MAX_AGE]
+        if links: day, link = links[len(links) // 2]; out.append((day, o.open(link, timeout=90).read()))
     return out
 
 
@@ -118,10 +129,12 @@ def load(chain, base, today):
     for wait in (0, 20, 60):
         time.sleep(wait)
         try:
-            prices = chain_prices([prices_in(b) for b in (from_hub if kind == 'hub' else from_shufersal)(user)])
+            files = (from_hub if kind == 'hub' else from_shufersal)(user)
+            prices = chain_prices([prices_in(b) for _, b in files])
             if len(prices) < 1000: raise ValueError(f'only {len(prices)} products')
-            print(f'{name}: {len(prices)} products', flush=True)
-            return {'d': today, 'name': name, 'slug': slug, 'p': prices}
+            day = min(d for d, _ in files).isoformat()
+            print(f'{name}: {len(prices)} products of {day}', flush=True)
+            return {'d': day, 'name': name, 'slug': slug, 'p': prices}
         except Exception as e: print(f'{name}: {type(e).__name__} {str(e)[:150]}', flush=True)
     if base:
         try:
@@ -131,6 +144,7 @@ def load(chain, base, today):
                 print(f'{name}: kept the prices of {old["d"]}', flush=True)
                 return old
         except Exception as e: print(f'{name}: no earlier prices ({type(e).__name__})', flush=True)
+    print(f'::warning::{name} is missing from the table', flush=True)
     return None
 
 

@@ -1,4 +1,4 @@
-import gzip, unittest
+import datetime, gzip, unittest
 import build as B
 
 XML = '''<?xml version="1.0" encoding="utf-8"?><Root><Items>
@@ -17,8 +17,13 @@ class T(unittest.TestCase):
         self.assertEqual(B.prices_in(gzip.compress(XML)), want)
 
     def test_newest(self):
-        self.assertEqual(sorted(B.newest_by_store(['PriceFull729-001-014-202612250500.gz', 'PriceFull729-001-014-202612260500.gz', 'PriceFull729-001-015-20261226-030000.gz', 'Price729-001-014-202612260900.gz'])),
+        self.assertEqual(sorted(B.newest_by_store(['PriceFull729-001-014-202612250500.gz', 'PriceFull729-001-014-202612260500.gz', 'PriceFull729-001-015-20261226-030000.gz', 'Price729-001-014-202612260900.gz', 'PriceFull729-001-016-202611010500.gz', 'PriceFull729-001-017.gz'], datetime.date(2026, 12, 27))),
                          ['PriceFull729-001-014-202612260500.gz', 'PriceFull729-001-015-20261226-030000.gz'])
+
+    def test_day(self):
+        self.assertEqual(B.file_day('PriceFull7290027600007-001-001-20261226-030000.gz'), datetime.date(2026, 12, 26))
+        self.assertEqual(B.file_day('PriceFull7290058140886-001-014-202612250500.gz'), datetime.date(2026, 12, 25))
+        self.assertIsNone(B.file_day('PriceFull729-001-20269999.gz'))
 
     def test_table(self):
         t = B.table([{'7290004131074': 7.0, '96385074': 5}, {'7290004131074': 7.5, '96385074': 50}, {'7290004131074': 42.0}])
