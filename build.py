@@ -112,7 +112,7 @@ def prices_in(blob):
 
 
 def barcode(code):
-    """EAN-13, EAN-8 or UPC-A with a right check digit, as the app writes it. Otherwise ''."""
+    """EAN-13, EAN-8 or UPC-A with a right check digit, written as 8 or 13 digits. Otherwise ''."""
     if not re.fullmatch(r'\d{8}|\d{12,13}', code): return ''
     if sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(reversed(code))) % 10: return ''
     code = code.zfill(13) if len(code) == 12 else code
