@@ -1,0 +1,34 @@
+name: prices
+on:
+  schedule:
+    - cron: '23 4 * * *'   # every night, 06:23 in Israel (07:23 in summer)
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+concurrency:
+  group: prices
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 test_build.py
+      - run: python3 build.py out "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: out
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      # GitHub stops a schedule after 60 days without a change in the repository; this starts the count again
+      - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/prices.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
